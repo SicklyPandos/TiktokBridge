@@ -46,13 +46,34 @@ function push(serverId, event) {
 }
 
 // ---------------------------------------------------------------- TikTok
+// Respaldo por si TikTok no manda el nombre. Agrega los giftId que veas en los logs (DEBUG=true).
+const KNOWN_GIFTS = {
+  5655: 'Rose',
+};
+
+function resolveGiftName(d) {
+  const ext = d.extendedGiftInfo;
+  const describe = (d.giftDetails?.describe || d.describe || '').replace(/^Sent\s+/i, '').trim();
+  return (
+    ext?.name ||
+    ext?.giftName ||
+    d.giftDetails?.giftName ||
+    d.giftName ||
+    describe ||
+    KNOWN_GIFTS[d.giftId] ||
+    `Gift #${d.giftId ?? '?'}`
+  );
+}
+
 function onGift(user, d) {
   if (DEBUG) console.log(`[${user}] gift raw:`, JSON.stringify(d));
   const room = rooms.get(user);
   if (!room) return;
 
+  const ext = d.extendedGiftInfo; // viene de la lista de regalos del live (enableExtendedGiftInfo)
+
   // Regalos con racha (giftType 1) llegan muchas veces; solo contamos el final de la racha.
-  const giftType = d.giftDetails?.giftType ?? d.giftType;
+  const giftType = ext?.type ?? d.giftDetails?.giftType ?? d.giftType;
   if (giftType === 1 && !d.repeatEnd) return;
 
   const count = d.repeatCount ?? 1;
@@ -60,9 +81,10 @@ function onGift(user, d) {
     type: 'gift',
     nickname: d.user?.nickname ?? d.nickname ?? '',
     uniqueId: d.user?.uniqueId ?? d.uniqueId ?? '',
-    giftName: d.giftDetails?.giftName ?? d.giftName ?? 'Gift',
+    giftName: resolveGiftName(d),
     count,
-    diamonds: (d.giftDetails?.diamondCount ?? d.diamondCount ?? 0) * count,
+    diamonds:
+      (ext?.diamond_count ?? ext?.diamondCount ?? d.giftDetails?.diamondCount ?? d.diamondCount ?? 0) * count,
   };
   for (const serverId of room.servers) push(serverId, event);
 }
@@ -78,10 +100,10 @@ function getRoom(user) {
     return room;
   }
 
-  const connection = new TikTokLiveConnection(
-    user,
-    SIGN_API_KEY ? { signApiKey: SIGN_API_KEY } : {}
-  );
+  const connection = new TikTokLiveConnection(user, {
+    enableExtendedGiftInfo: true, // carga la lista de regalos para saber el nombre de cada uno
+    ...(SIGN_API_KEY ? { signApiKey: SIGN_API_KEY } : {}),
+  });
   room = { connection, servers: new Set(), ready: null };
   rooms.set(user, room);
 
