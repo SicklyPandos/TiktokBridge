@@ -24,6 +24,8 @@ const DEBUG = process.env.DEBUG === 'true';
 
 const IDLE_TIMEOUT_MS = 60_000; // si un server de Roblox no consulta en 60s, se desvincula solo
 const MAX_QUEUE = 50;           // máximo de eventos pendientes por server
+const RECOVER_ATTEMPTS = 5;      // intentos para confirmar si el live terminó o fue una caída
+const RECOVER_BASE_MS = Number(process.env.RECOVER_BASE_MS) || 2000;
 
 if (!API_KEY) {
   console.error('Falta la variable de entorno API_KEY');
@@ -108,13 +110,86 @@ function getRoom(user) {
   rooms.set(user, room);
 
   connection.on(WebcastEvent.GIFT, (data) => onGift(user, data));
-  connection.on('streamEnd', () => endRoom(user, 'ended'));
-  connection.on('disconnected', () => endRoom(user, 'disconnected'));
+  // OJO: streamEnd también se dispara con lives "suspendidos"/pausados y con mensajes viejos
+  // al arrancar, y disconnected con cualquier caída de red. Por eso NO se desvincula directo:
+  // handleDrop() confirma primero si el live realmente terminó.
+  connection.on('streamEnd', (d) => {
+    console.log(`[${user}] streamEnd (action=${d?.action})`);
+    handleDrop(user, 'streamEnd').catch((e) => console.error(`[${user}] handleDrop:`, e));
+  });
+  connection.on('disconnected', (d) => {
+    console.log(`[${user}] disconnected (code=${d?.code} reason=${d?.reason || '-'})`);
+    handleDrop(user, 'disconnected').catch((e) => console.error(`[${user}] handleDrop:`, e));
+  });
   connection.on('error', (err) => console.error(`[${user}] error:`, err?.message ?? err));
 
   room.ready = connection.connect();
   room.ready.catch(() => {}); // el error real se maneja en /link
   return room;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Se llama cuando parece que el live terminó o se cayó la conexión.
+// Confirma si el streamer sigue en vivo; si sí, reconecta. Solo desvincula si de verdad terminó.
+async function handleDrop(user, reason) {
+  const room = rooms.get(user);
+  if (!room || !room.connection || room.recovering) return;
+  // Durante el arranque la librería maneja sus propios errores (y puede emitir streamEnd viejo)
+  if (room.connection.isConnecting) {
+    console.log(`[${user}] ${reason} ignorado: todavía conectando`);
+    if (reason === 'streamEnd') room.sawEndWhileConnecting = true; // /link lo verifica al terminar
+    return;
+  }
+
+  room.recovering = true;
+  let offlineChecks = 0;
+  try {
+    for (let attempt = 1; attempt <= RECOVER_ATTEMPTS; attempt++) {
+      await sleep(attempt * RECOVER_BASE_MS);
+      if (rooms.get(user) !== room) return; // ya cerraron la sala
+
+      if (room.connection.isConnected) {
+        console.log(`[${user}] sigue conectado, falsa alarma (${reason})`);
+        return;
+      }
+
+      let live;
+      try {
+        live = await room.connection.fetchIsLive();
+      } catch {
+        live = undefined; // no se pudo comprobar
+      }
+      if (rooms.get(user) !== room) return;
+
+      if (live === false) {
+        // Dos comprobaciones seguidas de "offline" antes de darlo por terminado
+        if (++offlineChecks >= 2) {
+          console.log(`[${user}] live terminado (confirmado)`);
+          return endRoom(user, 'ended');
+        }
+        continue;
+      }
+      offlineChecks = 0;
+
+      try {
+        await room.connection.connect();
+        console.log(`[${user}] reconectado tras ${reason} (intento ${attempt})`);
+        return;
+      } catch (err) {
+        console.log(`[${user}] reintento ${attempt} falló: ${err?.message ?? err}`);
+        if (err?.constructor?.name === 'UserOfflineError') offlineChecks++;
+        if (offlineChecks >= 2) {
+          console.log(`[${user}] live terminado (confirmado por conexión)`);
+          return endRoom(user, 'ended');
+        }
+      }
+    }
+    console.log(`[${user}] no se pudo recuperar la conexión`);
+    endRoom(user, 'disconnected');
+  } finally {
+    room.recovering = false;
+  }
 }
 
 // Cierra la sala. Si se pasa `type`, avisa a los servers vinculados antes de soltarlos.
@@ -178,10 +253,28 @@ app.post('/link', async (req, res) => {
   } catch (err) {
     unlinkServer(serverId);
     console.error(`[${tiktokUser}] no se pudo conectar:`, err?.message ?? err);
+    const offline = err?.constructor?.name === 'UserOfflineError';
     return res.status(502).json({
       ok: false,
-      error: `No pude conectar con @${tiktokUser}. ¿Está en live?`,
+      error: offline
+        ? `@${tiktokUser} no está en live ahora mismo.`
+        : `No pude conectar con @${tiktokUser}. Puede que no esté en live o que TikTok lo bloqueó; mira los logs.`,
     });
+  }
+
+  // Si llegó un aviso de fin de live mientras conectaba, confirmamos que de verdad esté en vivo
+  if (room.sawEndWhileConnecting && room.connection) {
+    let live;
+    try {
+      live = await room.connection.fetchIsLive();
+    } catch {
+      live = undefined; // no se pudo comprobar: damos el beneficio de la duda
+    }
+    if (live === false) {
+      unlinkServer(serverId);
+      console.log(`[${tiktokUser}] streamEnd al conectar y no está en live`);
+      return res.status(502).json({ ok: false, error: `@${tiktokUser} no está en live ahora mismo.` });
+    }
   }
 
   console.log(`[link] ${serverId} -> @${tiktokUser}`);
